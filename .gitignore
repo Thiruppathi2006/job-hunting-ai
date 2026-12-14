@@ -221,3 +221,14 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Project-specific ignores (secrets, uploaded resumes, and local data)
+.env.*
+!.env.example
+uploads/*
+!uploads/.gitkeep
+data/*
+!data/.gitkeep
+*.pdf
+*.docx
+
