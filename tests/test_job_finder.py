@@ -14,14 +14,19 @@ from shared.config import settings
 from shared.schemas import JobData
 
 
-def _mock_response(status_code: int = 200, json_data: object = None, json_error: bool = False) -> SimpleNamespace:
+def _mock_response(
+    status_code: int = 200,
+    json_data: object = None,
+    json_error: bool = False,
+    text: str = "",
+) -> SimpleNamespace:
     """Create a mock `requests.Response`-like object."""
     def _json() -> object:
         if json_error:
             raise ValueError("Invalid JSON")
         return json_data
 
-    return SimpleNamespace(status_code=status_code, json=_json)
+    return SimpleNamespace(status_code=status_code, json=_json, text=text)
 
 
 def _sample_api_item(**overrides: object) -> dict[str, object]:
@@ -79,9 +84,18 @@ def test_search_jobs_success_and_query_params(mock_get: object) -> None:
     assert job.apply_url == "https://example.com/apply/jsearch-001"
     assert job.posted_date == "2026-12-10T09:00:00.000Z"
 
+    called_url = mock_get.call_args.args[0]
+    called_headers = mock_get.call_args.kwargs["headers"]
     called_params = mock_get.call_args.kwargs["params"]
+
+    assert called_url == f"https://{settings.jsearch_api_host}/search-v2"
+    assert called_headers == {
+        "X-RapidAPI-Key": "test-key",
+        "X-RapidAPI-Host": settings.jsearch_api_host,
+    }
     assert "Python Developer" in called_params["query"]
     assert "Bengaluru" in called_params["query"]
+    assert called_params["country"] == "in"
 
 
 def test_empty_role_raises_value_error() -> None:
@@ -104,6 +118,51 @@ def test_invalid_api_credentials_raises_permission_error(mock_get: object) -> No
     mock_get.return_value = _mock_response(403, {"message": "Forbidden"})
     with pytest.raises(PermissionError, match="rejected the provided credentials"):
         search_jobs(role="Python Developer", location="Remote", api_key="bad-key")
+
+
+@patch("job_finder.tools.requests.get")
+def test_search_jobs_v2_nested_jobs_payload(mock_get: object) -> None:
+    """search_jobs supports JSearch /search-v2 nested data.jobs response shape."""
+    v2_item = {
+        "job_id": "v2-001",
+        "job_title": "Python AI Engineer",
+        "employer_name": "TechIndia",
+        "job_location": "Hyderabad, Telangana",
+        "job_description": "Build FastAPI and Python services.",
+        "job_salary_string": "₹12L - ₹18L",
+        "job_posted_at": "2 days ago",
+        "job_apply_link": "https://example.com/v2-001",
+    }
+    mock_get.return_value = _mock_response(
+        200, {"status": "OK", "data": {"jobs": [v2_item], "cursor": None}}
+    )
+
+    results = search_jobs(role="Python AI Engineer", location="Hyderabad", api_key="secret-test-key")
+    assert len(results) == 1
+    assert results[0].job_id == "v2-001"
+    assert results[0].location == "Hyderabad, Telangana"
+    assert results[0].salary == "₹12L - ₹18L"
+    assert results[0].posted_date == "2 days ago"
+
+
+@patch("job_finder.tools.requests.get")
+def test_404_error_includes_safe_diagnostics_without_api_key(mock_get: object) -> None:
+    """HTTP 404 error includes URL, host, and truncated body, never the API key."""
+    secret_key = "super-secret-rapidapi-key"
+    mock_get.return_value = _mock_response(
+        404,
+        text='{"message":"Endpoint does not exist"}',
+    )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        search_jobs(role="Python Developer", api_key=secret_key)
+
+    msg = str(exc_info.value)
+    assert "HTTP 404" in msg
+    assert "/search-v2" in msg
+    assert settings.jsearch_api_host in msg
+    assert "Endpoint does not exist" in msg
+    assert secret_key not in msg
 
 
 @patch("job_finder.tools.requests.get")

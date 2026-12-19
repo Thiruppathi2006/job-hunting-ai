@@ -7,6 +7,7 @@ deduplicate results without inventing missing fields.
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any, Optional
 
@@ -15,6 +16,7 @@ import requests
 from shared.config import settings
 from shared.schemas import JobData
 
+logger = logging.getLogger(__name__)
 DEFAULT_TIMEOUT_SECONDS = 15
 
 # Curated technical skills used only to extract skills explicitly present
@@ -69,6 +71,9 @@ def _format_location(raw: dict[str, Any]) -> Optional[str]:
     ]
     if parts:
         return ", ".join(parts)
+    job_loc = raw.get("job_location")
+    if isinstance(job_loc, str) and job_loc.strip():
+        return job_loc.strip()
     if raw.get("job_is_remote") is True:
         return "Remote"
     return None
@@ -82,6 +87,9 @@ def _format_salary(raw: dict[str, Any]) -> Optional[str]:
     period = raw.get("job_salary_period") or ""
 
     if min_sal is None and max_sal is None:
+        sal_str = raw.get("job_salary_string")
+        if isinstance(sal_str, str) and sal_str.strip():
+            return sal_str.strip()
         return None
 
     def _fmt(val: Any) -> str:
@@ -169,7 +177,7 @@ def _parse_jsearch_item(raw: dict[str, Any]) -> Optional[JobData]:
     if not job_id:
         job_id = f"{company.lower()}::{title.lower()}"
 
-    posted_date = raw.get("job_posted_at_datetime_utc")
+    posted_date = raw.get("job_posted_at_datetime_utc") or raw.get("job_posted_at")
     if isinstance(posted_date, str):
         posted_date = posted_date.strip() or None
     else:
@@ -221,6 +229,7 @@ def search_jobs(
     location: str = "",
     skills: Optional[list[str]] = None,
     num_results: int = 10,
+    country: str = "in",
     api_key: Optional[str] = None,
     api_host: Optional[str] = None,
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
@@ -232,6 +241,7 @@ def search_jobs(
         location: Preferred job location (city, state, country, or 'Remote').
         skills: Optional list of relevant skills to refine the search query.
         num_results: Maximum number of deduplicated listings to return.
+        country: Two-letter ISO country code for JSearch (defaults to `'in'`).
         api_key: Optional RapidAPI key override (defaults to `settings.jsearch_api_key`).
         api_host: Optional RapidAPI host override (defaults to `settings.jsearch_api_host`).
         timeout: HTTP request timeout in seconds.
@@ -269,7 +279,7 @@ def search_jobs(
         query_parts.append(f"in {clean_location}")
 
     query = " ".join(query_parts)
-    url = f"https://{resolved_host}/search"
+    url = f"https://{resolved_host}/search-v2"
     headers = {
         "X-RapidAPI-Key": resolved_key,
         "X-RapidAPI-Host": resolved_host,
@@ -278,6 +288,7 @@ def search_jobs(
         "query": query,
         "page": "1",
         "num_pages": "1",
+        "country": (country or "in").strip().lower(),
     }
 
     try:
@@ -291,18 +302,29 @@ def search_jobs(
             "Network error occurred while contacting the JSearch API."
         ) from exc
 
+    raw_body_snippet = str(getattr(response, "text", "") or "")[:300].strip()
+    logger.debug(
+        "JSearch request url=%s host=%s status=%s body=%s",
+        url,
+        resolved_host,
+        response.status_code,
+        raw_body_snippet,
+    )
+
     if response.status_code in (401, 403):
         raise PermissionError(
             "JSearch API rejected the provided credentials (HTTP "
-            f"{response.status_code}). Check JSEARCH_API_KEY and JSEARCH_API_HOST in .env."
+            f"{response.status_code}) at {url}. Check JSEARCH_API_KEY and JSEARCH_API_HOST in .env."
         )
     if response.status_code == 429:
         raise RuntimeError(
-            "JSearch API rate limit exceeded (HTTP 429). Please retry later."
+            f"JSearch API rate limit exceeded (HTTP 429) at {url}. Please retry later."
         )
     if response.status_code != 200:
+        detail = f" Response: {raw_body_snippet}" if raw_body_snippet else ""
         raise RuntimeError(
-            f"JSearch API request failed with HTTP {response.status_code}."
+            f"JSearch API request failed with HTTP {response.status_code} "
+            f"(host={resolved_host}, url={url}).{detail}"
         )
 
     try:
@@ -313,9 +335,15 @@ def search_jobs(
     if not isinstance(payload, dict) or "data" not in payload:
         raise ValueError("Unexpected response structure from JSearch API.")
 
-    raw_items = payload.get("data")
-    if not isinstance(raw_items, list):
-        raise ValueError("JSearch API 'data' field must be a list.")
+    data_field = payload.get("data")
+    if isinstance(data_field, dict) and isinstance(data_field.get("jobs"), list):
+        raw_items = data_field["jobs"]
+    elif isinstance(data_field, list):
+        raw_items = data_field
+    else:
+        raise ValueError(
+            "JSearch API 'data' field must be a list or a dict containing 'jobs'."
+        )
 
     parsed = [
         job
